@@ -855,6 +855,39 @@ class TestCubicSpline:
         S = CubicSpline(x, y, bc_type=[(1, 2 + 0.5j), (2, 0.5 - 1j)])
         self.check_correctness(S, (1, 2 + 0.5j), (2, 0.5 - 1j))  # pyright: ignore
 
+    def test_periodic(self):
+        n = 10
+        x = np.linspace(0, 2 * np.pi, n)
+        y = np.sin(x)
+        y[-1] = y[0]
+
+        S = CubicSpline(x, y, bc_type="periodic")
+        self.check_correctness(S, "periodic", "periodic")
+
+        S_scipy = scipy.interpolate.CubicSpline(x, y, bc_type="periodic")
+        xq = np.linspace(0, 2* np.pi, 100)
+        assert_allclose(S(xq), S_scipy(xq), rtol=1e-10, atol=1e-14)
+        assert_allclose(S(xq, 1), S_scipy(xq, 1), rtol=1e-10, atol=1e-14)
+        assert_allclose(S(xq, 2), S_scipy(xq, 2), rtol=1e-10, atol=1e-14)
+
+    def test_periodic_multidim(self):
+        n = 10
+        x = np.linspace(0, 2 * np.pi, n)
+        y = np.column_stack([np.sin(x), np.cos(x)])
+        y[-1] = y[0]
+
+        S = CubicSpline(x, y, bc_type="periodic")
+        self.check_correctness(S, "periodic", "periodic")
+
+        S_scipy = scipy.interpolate.CubicSpline(x, y, bc_type="periodic")
+        xq = np.linspace(0, 2 * np.pi, 50)
+        assert_allclose(S(xq), S_scipy(xq), rtol=1e-10, atol=1e-14)
+
+    def test_periodic_validation(self):
+        x = np.array([0, 1, 2, 3])
+        y = np.array([0, 1, 2, 3])
+        assert_raises(ValueError, CubicSpline, x, y, 0, "periodic", True)
+        
     def test_incorrect_inputs(self):
         x = np.array([1, 2, 3, 4])
         y = np.array([1, 2, 3, 4])

@@ -103,7 +103,8 @@ def _cubic1(x, f, axis):
 
 def _validate_bc(bc_type, expected_deriv_shape, dtype):
     if isinstance(bc_type, str):
-        errorif(bc_type == "periodic", NotImplementedError)
+        if bc_type == "periodic":
+            return ("periodic", "periodic"), dtype # special string marker
         bc_type = (bc_type, bc_type)
 
     else:
@@ -124,7 +125,6 @@ def _validate_bc(bc_type, expected_deriv_shape, dtype):
     validated_bc = []
     for bc in bc_type:
         if isinstance(bc, str):
-            errorif(bc_type == "periodic", NotImplementedError)
             if bc == "clamped":
                 validated_bc.append((1, jnp.zeros(expected_deriv_shape)))
             elif bc == "natural":
@@ -200,6 +200,106 @@ def _cubic2(x, f, axis, bc, dtype):
 
         solve = lambda b: jnp.linalg.solve(A, b)
         fx = jnp.vectorize(solve, signature="(n)->(n)")(b.T).T
+        fx = jnp.moveaxis(fx, 0, axis)
+
+
+    elif bc[0] == "periodic":
+        # Due to the periodicity, and because y[-1] = y[0], the
+        # linear system has (n-1)=k unknowns/equations instead of n:
+        k = n - 1
+
+        # Also, due to the periodicity, the system is not tri-diagonal.
+        # We need to compute a "condensed" matrix of shape (n-2, n-2).
+        # See https://web.archive.org/web/20151220180652/http://www.cfm.brown.edu/people/gk/chap6/node14.html
+        # for more explanations.
+        # The condensed matrix is obtained by removing the last column
+        # and last row of the (n-1, n-1) system matrix. The removed
+        # values are saved in scalar variables with the (n-1, n-1)
+        # system matrix indices forming their names:
+
+        # kxk system in banded format (scipy indexing)
+        # A_band[0, j] = A[j-1, j] (upper diagonal)
+        # A_band[1, j] = A[j, j] (main diagonal)
+        # A_band[2, j] = A[j+1, j] (lower diagonal)
+        A_band = jnp.zeros((3, k), dtype=x.dtype)
+
+        # Interior equations (rows 1 to k-2)
+        # scipy: A[1, 1:k-1] = 2*(dx[:k-2] + dx[1:k-1])
+        A_band = A_band.at[1, 1 : k - 1].set(2 * (dx[: k - 2] + dx[1 : k - 1]))
+        A_band = A_band.at[0, 2:k].set(dx[: k - 2])  # upper diag for interior
+        A_band = A_band.at[2, 0 : k - 2].set(dx[1 : k - 1])  # lower diag for interior
+
+        # Row 0 (first periodic equation): wrap-around
+        A_band = A_band.at[1, 0].set(2 * (dx[-1] + dx[0]))
+        A_band = A_band.at[0, 1].set(dx[0])
+        # A[0, k-1] = dx[-1] is corner element (handled below)
+
+        # Row k-1 (last periodic equation): wrap-around
+        A_band = A_band.at[1, k - 1].set(2 * (dx[k - 2] + dx[k - 1]))
+        A_band = A_band.at[2, k - 2].set(dx[k - 1])
+
+        b = jnp.zeros((k,) + f.shape[1:], dtype=dtype)
+        b = b.at[0].set(3 * (dxr[0] * df[-1] + dxr[-1] * df[0]))
+        b = b.at[1 : k - 1].set(
+            3 * (dxr[1 : k - 1] * df[: k - 2] + dxr[: k - 2] * df[1 : k - 1])
+        )
+        b = b.at[k - 1].set(3 * (dxr[k - 1] * df[k - 2] + dxr[k - 2] * df[k - 1]))
+
+        # Corner values
+        a_0_km1 = dx[-1] # upper-right corner
+        a_km1_0 = dx[k - 2] # lower-left corner
+        a_km1_km1 = A_band[1, k - 1] 
+        a_km1_km2 = A_band[2, k - 2] 
+        a_km2_km1 = A_band[0, k - 1] 
+
+        # Condensed system: remove last row/column
+        Ac_band = A_band[:, : k - 1]
+
+        # tridiag
+        diag_c = Ac_band[1, :] # length k-1
+        upper_c = Ac_band[0, 1:] # length k-2
+        lower_c = Ac_band[2, : k - 2] # length k-2
+
+        b1 = b[: k - 1].copy()
+        b2 = jnp.zeros((k - 1,), dtype=dtype)
+        b2 = b2.at[0].set(-a_0_km1) # from A[0, k-1]
+        b2 = b2.at[-1].set(-a_km2_km1) # from A[k-2, k-1]
+
+        # dtype handline
+        dtype_solve = jnp.result_type(diag_c, lower_c, upper_c, b1)
+        diag_c = diag_c.astype(dtype_solve)
+        lower_c = lower_c.astype(dtype_solve)
+        upper_c = upper_c.astype(dtype_solve)
+        b1 = b1.astype(dtype_solve)
+        b2 = b2.astype(dtype_solve)
+
+        A_c = lx.TridiagonalLinearOperator(diag_c, lower_c, upper_c)
+
+        # Solve A_c @ s1 = b1 and A_c @ s2 = b2
+        solve_tridiag = lambda rhs: lx.linear_solve(A_c, rhs, lx.Tridiagonal()).value
+        s1 = jnp.vectorize(solve_tridiag, signature="(n)->(n)")(b1.T).T
+        s2 = solve_tridiag(b2)
+
+        # Compute s[k-1] from the last equation of k system:
+        # a_km1_0 * s[0] + a_km1_km2 * s[k-2] + a_km1_km1 * s[k-1] = b[k-1]
+        # With s[0:k-1] = s1 + s[k-1] * s2:
+        # a_km1_0 * (s1[0] + s[k-1]*s2[0]) + a_km1_km2 * (s1[-1] + s[k-1]*s2[-1])
+        #     + a_km1_km1 * s[k-1] = b[k-1]
+        s_km1_numer = b[-1] - a_km1_0 * s1[0] - a_km1_km2 * s1[-1]
+        s_km1_denom = a_km1_km1 + a_km1_0 * s2[0] + a_km1_km2 * s2[-1]
+        s_km1 = s_km1_numer / s_km1_denom
+
+        # Recover full solution: s[0:k-1] = s1 + s_km1 * s2
+        if s1.ndim > 1:
+            s_interior = s1 + s_km1[None, :] * s2[:, None]
+        else:
+            s_interior = s1 + s_km1 * s2
+
+        # Build full derivative array: [s[0], ..., s[k-1], s[n-1]=s[0]]
+        fx = jnp.zeros((n,) + f.shape[1:], dtype=dtype)
+        fx = fx.at[: k - 1].set(s_interior)
+        fx = fx.at[k - 1].set(s_km1)
+        fx = fx.at[-1].set(fx[0])  # s[n-1] = s[0] by periodicity
         fx = jnp.moveaxis(fx, 0, axis)
 
     else:

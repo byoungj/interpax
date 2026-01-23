@@ -805,5 +805,15 @@ class CubicSpline(CubicHermiteSpline):
         check: bool = True,
     ):
         x, _, y, axis, _ = prepare_input(x, y, axis, check=check)
+
+        if bc_type == "periodic" and check:
+            y_first = jnp.take(y, 0, axis=axis)
+            y_last = jnp.take(y, -1, axis=axis)
+            if not jnp.allclose(y_first, y_last):
+                raise ValueError(
+                    "For periodic bc_type, y[0] must equal y[-1]."
+                    f"Got y[0]={y_first}, y[-1]={y_last}"
+                )
+            
         df = approx_df(x, y, "cubic2", axis, bc_type=bc_type)
         super().__init__(x, y, df, axis=axis, extrapolate=extrapolate, check=check)
